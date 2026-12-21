@@ -14,6 +14,14 @@ import {
 import { calculateDailyReconciliation } from '../core/reconciliation.ts';
 import type { UserRole } from './auth.ts';
 
+export class ClosureDeletedError extends Error {
+  status = 409;
+  constructor(message = 'Este cuadre fue eliminado y solo puede ser recuperado desde la papelera.') {
+    super(message);
+    this.name = 'ClosureDeletedError';
+  }
+}
+
 /**
  * Computes the automatic carry-over pending balance for a branch on a given date:
  * - Looks up the most recent non-deleted closure strictly before targetDate.
@@ -74,8 +82,7 @@ export async function getOrCreateDailyClosure(
   if (existing.length > 0) {
     const row = existing[0];
     if (row.deletedAt) {
-      // Restore soft-deleted record only when recreated? No — return null so developer restores or handles it
-      throw new Error('Este cuadre fue eliminado y solo puede ser recuperado por el desarrollador.');
+      throw new ClosureDeletedError();
     }
     return recalculateClosure(row.id);
   }
@@ -231,6 +238,30 @@ export async function recalculateClosureAndCascade(closureId: number) {
 }
 
 /**
+ * Recalculates all active closures strictly after `afterDate` for a branch (used after soft-deleting a closure).
+ */
+export async function recalculateSubsequentClosures(
+  branchId: number,
+  afterDate: string,
+): Promise<void> {
+  const subsequent = await db
+    .select({ id: dailyClosures.id })
+    .from(dailyClosures)
+    .where(
+      and(
+        eq(dailyClosures.branchId, branchId),
+        gt(dailyClosures.closureDate, afterDate),
+        isNull(dailyClosures.deletedAt),
+      ),
+    )
+    .orderBy(asc(dailyClosures.closureDate));
+
+  for (const nextRow of subsequent) {
+    await recalculateClosure(nextRow.id);
+  }
+}
+
+/**
  * Returns full hydrated detail of a daily closure for UI or PDF generation.
  * Enforces developer anonymity for non-developer viewers.
  */
@@ -334,6 +365,16 @@ export async function getClosureFullDetail(closureId: number, viewerRole: UserRo
   return {
     closure: {
       ...closure,
+      cashSales: Number(closure.cashSales),
+      cardSales: Number(closure.cardSales),
+      totalSales: Number(closure.totalSales),
+      cashReceiptsTotal: Number(closure.cashReceiptsTotal),
+      cardReceiptsTotal: Number(closure.cardReceiptsTotal),
+      cashCreditNotesTotal: Number(closure.cashCreditNotesTotal),
+      previousPendingBalance: Number(closure.previousPendingBalance),
+      cashToConsign: Number(closure.cashToConsign),
+      consignedTotal: Number(closure.consignedTotal),
+      difference: Number(closure.difference),
       unresolvedMixedCount,
       canClose: unresolvedMixedCount === 0,
     },
@@ -347,11 +388,17 @@ export async function getClosureFullDetail(closureId: number, viewerRole: UserRo
           columnMapping: branch.columnMappingJson ?? null,
         }
       : null,
-    invoices: visibleInvoices,
+    invoices: visibleInvoices.map((inv) => ({
+      ...inv,
+      documentAmount: Number(inv.documentAmount),
+      cashAmount: Number(inv.cashAmount),
+      cardAmount: Number(inv.cardAmount),
+      nonCashAmount: Number(inv.nonCashAmount),
+    })),
     nonCashExcludedCount,
-    receipts: recRows,
-    creditNotes: ncRows,
-    consignments: consRows,
+    receipts: recRows.map((r) => ({ ...r, amount: Number(r.amount) })),
+    creditNotes: ncRows.map((n) => ({ ...n, amount: Number(n.amount) })),
+    consignments: consRows.map((c) => ({ ...c, amount: Number(c.amount) })),
     comments: safeComments,
     imports: safeImports,
   };

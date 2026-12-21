@@ -22,9 +22,13 @@ import {
   recordAuditLog,
   requireAuth,
   requireRole,
+  revokeUserSessions,
   type AuthRequest,
 } from '../auth.ts';
-import { recalculateClosureAndCascade } from '../closureService.ts';
+import {
+  recalculateClosureAndCascade,
+  recalculateSubsequentClosures,
+} from '../closureService.ts';
 import {
   buildBackupWorkbook,
   buildBackupZipBuffer,
@@ -35,6 +39,11 @@ export const adminRouter = Router();
 
 // Strictly enforce DEVELOPER-ONLY access on every route in this router
 adminRouter.use(requireAuth, requireRole('developer'));
+
+function parsePositiveInt(raw: unknown): number | null {
+  const n = Number(raw);
+  return Number.isInteger(n) && n > 0 ? n : null;
+}
 
 const logoUpload = multer({
   storage: multer.memoryStorage(),
@@ -95,9 +104,20 @@ adminRouter.post('/users', async (req: AuthRequest, res) => {
       res.status(400).json({ error: 'El PIN debe tener exactamente 4 dígitos numéricos.' });
       return;
     }
-    if (role === 'cashier' && (!Number.isInteger(branchId) || (branchId ?? 0) <= 0)) {
-      res.status(400).json({ error: 'Selecciona la sede asignada al cajero.' });
-      return;
+    if (role === 'cashier') {
+      if (!Number.isInteger(branchId) || (branchId ?? 0) <= 0) {
+        res.status(400).json({ error: 'Selecciona la sede asignada al cajero.' });
+        return;
+      }
+      const validBranch = await db
+        .select({ id: branches.id })
+        .from(branches)
+        .where(and(eq(branches.id, branchId!), isNull(branches.deletedAt)))
+        .limit(1);
+      if (validBranch.length === 0) {
+        res.status(400).json({ error: 'La sede seleccionada no existe.' });
+        return;
+      }
     }
 
     const existing = await db
@@ -154,7 +174,11 @@ adminRouter.post('/users', async (req: AuthRequest, res) => {
 
 adminRouter.patch('/users/:id', async (req: AuthRequest, res) => {
   try {
-    const userId = Number(req.params['id']);
+    const userId = parsePositiveInt(req.params['id']);
+    if (!userId) {
+      res.status(400).json({ error: 'Identificador de usuario inválido.' });
+      return;
+    }
     const existing = await db
       .select()
       .from(users)
@@ -211,6 +235,11 @@ adminRouter.patch('/users/:id', async (req: AuthRequest, res) => {
 
     await db.update(users).set(updates).where(eq(users.id, userId));
 
+    // Immediately revoke active sessions if user was deactivated or PIN was reset
+    if (updates['isActive'] === false || changedFields['pinChanged'] === true) {
+      await revokeUserSessions(userId);
+    }
+
     await recordAuditLog({
       actorUserId: req.user!.id,
       actorUsername: req.user!.username,
@@ -232,7 +261,11 @@ adminRouter.patch('/users/:id', async (req: AuthRequest, res) => {
 
 adminRouter.delete('/users/:id', async (req: AuthRequest, res) => {
   try {
-    const userId = Number(req.params['id']);
+    const userId = parsePositiveInt(req.params['id']);
+    if (!userId) {
+      res.status(400).json({ error: 'Identificador de usuario inválido.' });
+      return;
+    }
     const existing = await db
       .select()
       .from(users)
@@ -248,6 +281,8 @@ adminRouter.delete('/users/:id', async (req: AuthRequest, res) => {
       .update(users)
       .set({ deletedAt: new Date(), isActive: false, updatedAt: new Date() })
       .where(eq(users.id, userId));
+
+    await revokeUserSessions(userId);
 
     await recordAuditLog({
       actorUserId: req.user!.id,
@@ -324,7 +359,11 @@ adminRouter.get('/branches', async (_req, res) => {
 
 adminRouter.patch('/branches/:id', async (req: AuthRequest, res) => {
   try {
-    const branchId = Number(req.params['id']);
+    const branchId = parsePositiveInt(req.params['id']);
+    if (!branchId) {
+      res.status(400).json({ error: 'Identificador de sede inválido.' });
+      return;
+    }
     const existing = await db
       .select()
       .from(branches)
@@ -470,7 +509,11 @@ adminRouter.post('/payment-catalog', async (req: AuthRequest, res) => {
 
 adminRouter.patch('/payment-catalog/:id', async (req: AuthRequest, res) => {
   try {
-    const id = Number(req.params['id']);
+    const id = parsePositiveInt(req.params['id']);
+    if (!id) {
+      res.status(400).json({ error: 'Identificador de forma de pago inválido.' });
+      return;
+    }
     const updates: Record<string, unknown> = { updatedAt: new Date() };
     if (typeof req.body?.label === 'string' && req.body.label.trim()) {
       updates['label'] = req.body.label.trim();
@@ -783,7 +826,11 @@ adminRouter.get('/project-zip', async (req: AuthRequest, res) => {
 
 adminRouter.delete('/closures/:id', async (req: AuthRequest, res) => {
   try {
-    const closureId = Number(req.params['id']);
+    const closureId = parsePositiveInt(req.params['id']);
+    if (!closureId) {
+      res.status(400).json({ error: 'Identificador de cuadre inválido.' });
+      return;
+    }
     const rows = await db
       .select()
       .from(dailyClosures)
@@ -799,6 +846,9 @@ adminRouter.delete('/closures/:id', async (req: AuthRequest, res) => {
       .update(dailyClosures)
       .set({ deletedAt: new Date(), updatedAt: new Date() })
       .where(eq(dailyClosures.id, closureId));
+
+    // Recalculate subsequent days of this branch so carried-over pending balances stay exact
+    await recalculateSubsequentClosures(rows[0].branchId, rows[0].closureDate);
 
     await recordAuditLog({
       actorUserId: req.user!.id,

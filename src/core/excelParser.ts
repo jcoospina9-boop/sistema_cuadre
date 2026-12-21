@@ -142,6 +142,7 @@ export interface ErpImportParseResult {
   ignoredConditionCount: number;
   ignoredDateCount: number;
   ignoredEmptyCount: number;
+  duplicateInFileCount?: number;
   unrecognizedPaymentCodes: string[];
 }
 
@@ -302,20 +303,26 @@ export function parseErpWorkbook(
   options: ParseErpOptions,
 ): ErpImportParseResult {
   let workbook: XLSX.WorkBook;
-  if (isBinarySpreadsheetBuffer(fileBuffer)) {
-    workbook = XLSX.read(fileBuffer, {
-      type: 'buffer',
-      cellDates: false,
-      raw: true,
-    });
-  } else {
-    // Strip UTF-8 BOM cleanly for CSV / text exports (avoids SheetJS double-BOM slicing bug)
-    const text = fileBuffer.toString('utf8').replace(/^\uFEFF/, '');
-    workbook = XLSX.read(text, {
-      type: 'string',
-      cellDates: false,
-      raw: true,
-    });
+  try {
+    if (isBinarySpreadsheetBuffer(fileBuffer)) {
+      workbook = XLSX.read(fileBuffer, {
+        type: 'buffer',
+        cellDates: false,
+        raw: true,
+      });
+    } else {
+      // Strip UTF-8 BOM cleanly for CSV / text exports (avoids SheetJS double-BOM slicing bug)
+      const text = fileBuffer.toString('utf8').replace(/^\uFEFF/, '');
+      workbook = XLSX.read(text, {
+        type: 'string',
+        cellDates: false,
+        raw: true,
+      });
+    }
+  } catch {
+    throw new Error(
+      'El archivo está dañado o no tiene un formato Excel/CSV válido. Exporta nuevamente el archivo desde el ERP.',
+    );
   }
 
   const firstSheetName = workbook.SheetNames[0];
@@ -395,12 +402,13 @@ export function parseErpWorkbook(
 
   const detectedWarehousesSet = new Set<string>();
   const unrecognizedSet = new Set<string>();
-  const importedInvoices: ParsedInvoiceRow[] = [];
+  const importedByKey = new Map<string, ParsedInvoiceRow>();
 
   let totalRowsRead = 0;
   let ignoredEmptyCount = 0;
   let ignoredConditionCount = 0;
-  let ignoredDateCount = 0;
+  const ignoredDateCount = 0;
+  let duplicateInFileCount = 0;
 
   const getCell = (row: unknown[], field: CanonicalFieldKey): unknown => {
     const idx = colIndexByField[field];
@@ -467,7 +475,11 @@ export function parseErpWorkbook(
     const creatorUser = String(getCell(row, 'usuario_creador') ?? '').trim() || null;
     const comment = String(getCell(row, 'comentario') ?? '').trim() || null;
 
-    importedInvoices.push({
+    const dedupKey = `${voucherType}::${invoiceNumber}`;
+    if (importedByKey.has(dedupKey)) {
+      duplicateInFileCount++;
+    }
+    importedByKey.set(dedupKey, {
       voucherType,
       invoiceNumber,
       invoiceDate: parsedDate ?? options.targetDate,
@@ -488,6 +500,8 @@ export function parseErpWorkbook(
       allocations: initialAlloc.allocations,
     });
   }
+
+  const importedInvoices = Array.from(importedByKey.values());
 
   // Check warehouse mismatch if Bodega column is present and branch has expectedWarehouse
   const detectedWarehouses = Array.from(detectedWarehousesSet);
@@ -513,6 +527,7 @@ export function parseErpWorkbook(
         ignoredConditionCount,
         ignoredDateCount,
         ignoredEmptyCount,
+        duplicateInFileCount,
         unrecognizedPaymentCodes: Array.from(unrecognizedSet),
       };
     }
@@ -529,6 +544,7 @@ export function parseErpWorkbook(
     ignoredConditionCount,
     ignoredDateCount,
     ignoredEmptyCount,
+    duplicateInFileCount,
     unrecognizedPaymentCodes: Array.from(unrecognizedSet),
   };
 }

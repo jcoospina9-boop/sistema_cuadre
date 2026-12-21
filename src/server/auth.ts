@@ -1,6 +1,6 @@
 import crypto from 'crypto';
 import bcrypt from 'bcryptjs';
-import { and, eq, gt, isNull } from 'drizzle-orm';
+import { and, eq, gt, isNull, lt } from 'drizzle-orm';
 import type { NextFunction, Request, Response } from 'express';
 import { db } from '../db/index.ts';
 import { auditLogs, sessions, users } from '../db/schema.ts';
@@ -67,9 +67,24 @@ export function getClientIp(req: Request): string {
 // Rate limiter for login attempts: max 5 failed attempts per 15 min per (ip + username) AND per username globally
 const LOGIN_WINDOW_MS = 15 * 60 * 1000;
 const MAX_LOGIN_ATTEMPTS = 5;
+const MAX_TRACKED_LOGIN_KEYS = 2000;
 const failedLoginMap = new Map<string, number[]>();
 
+function sweepExpiredLoginKeys(now: number): void {
+  for (const [k, timestamps] of failedLoginMap.entries()) {
+    const active = timestamps.filter((ts) => now - ts < LOGIN_WINDOW_MS);
+    if (active.length === 0) {
+      failedLoginMap.delete(k);
+    } else {
+      failedLoginMap.set(k, active);
+    }
+  }
+}
+
 function pruneBucket(key: string, now: number): number[] {
+  if (failedLoginMap.size > MAX_TRACKED_LOGIN_KEYS) {
+    sweepExpiredLoginKeys(now);
+  }
   const attempts = (failedLoginMap.get(key) ?? []).filter(
     (ts) => now - ts < LOGIN_WINDOW_MS,
   );
@@ -160,13 +175,17 @@ export function clearSessionCookie(req: Request, res: Response): void {
   res.setHeader('Set-Cookie', parts.join('; '));
 }
 
+let lastSessionCleanupAt = 0;
+const SESSION_CLEANUP_INTERVAL_MS = 15 * 60 * 1000;
+
 export async function createUserSession(
   userId: number,
   req: Request,
 ): Promise<string> {
   const rawToken = generateSessionToken();
   const tokenHash = hashSessionToken(rawToken);
-  const expiresAt = new Date(Date.now() + SESSION_TTL_MS);
+  const now = Date.now();
+  const expiresAt = new Date(now + SESSION_TTL_MS);
 
   await db.insert(sessions).values({
     tokenHash,
@@ -176,11 +195,24 @@ export async function createUserSession(
     userAgent: String(req.headers['user-agent'] ?? '').slice(0, 250),
   });
 
+  if (now - lastSessionCleanupAt > SESSION_CLEANUP_INTERVAL_MS) {
+    lastSessionCleanupAt = now;
+    db.delete(sessions)
+      .where(lt(sessions.expiresAt, new Date(now)))
+      .catch(() => {
+        // Non-critical background cleanup
+      });
+  }
+
   return rawToken;
 }
 
 export async function destroySession(tokenHash: string): Promise<void> {
   await db.delete(sessions).where(eq(sessions.tokenHash, tokenHash));
+}
+
+export async function revokeUserSessions(userId: number): Promise<void> {
+  await db.delete(sessions).where(eq(sessions.userId, userId));
 }
 
 export async function recordAuditLog(params: {

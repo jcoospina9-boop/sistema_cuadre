@@ -30,6 +30,7 @@ import {
   type AuthRequest,
 } from '../auth.ts';
 import {
+  ClosureDeletedError,
   getClosureFullDetail,
   getOrCreateDailyClosure,
   recalculateClosureAndCascade,
@@ -55,7 +56,17 @@ const upload = multer({
   },
 });
 
-async function loadClosureWithAuth(req: AuthRequest, closureId: number) {
+function parsePositiveInt(raw: unknown): number | null {
+  const n = Number(raw);
+  return Number.isInteger(n) && n > 0 ? n : null;
+}
+
+async function loadClosureWithAuth(req: AuthRequest, closureIdRaw: unknown) {
+  const closureId = parsePositiveInt(closureIdRaw);
+  if (!closureId) {
+    return { errorStatus: 400, errorMsg: 'Identificador de cuadre inválido.', closure: null };
+  }
+
   const rows = await db
     .select()
     .from(dailyClosures)
@@ -119,6 +130,10 @@ closureRouter.get('/daily', requireAuth, async (req: AuthRequest, res) => {
     const detail = await getClosureFullDetail(closure.id, user.role);
     res.json(detail);
   } catch (error) {
+    if (error instanceof ClosureDeletedError) {
+      res.status(error.status).json({ error: error.message });
+      return;
+    }
     console.error('Error cargando cuadre del día:', error);
     const msg = error instanceof Error ? error.message : 'No fue posible cargar el cuadre del día.';
     res.status(500).json({ error: msg });
@@ -230,10 +245,16 @@ closureRouter.post(
   },
   async (req: AuthRequest, res) => {
     try {
-      const closureId = Number(req.params['id']);
-      const { errorStatus, errorMsg, closure } = await loadClosureWithAuth(req, closureId);
+      const { errorStatus, errorMsg, closure } = await loadClosureWithAuth(req, req.params['id']);
       if (!closure) {
         res.status(errorStatus).json({ error: errorMsg });
+        return;
+      }
+
+      if (req.user!.role === 'reviewer') {
+        res.status(403).json({
+          error: 'El receptor solo puede revisar, comentar o devolver cuadres.',
+        });
         return;
       }
 
@@ -286,14 +307,25 @@ closureRouter.post(
         isActive: c.isActive,
       }));
 
-      const parseResult = parseErpWorkbook(req.file.buffer, {
-        targetDate: closure.closureDate,
-        expectedWarehouse: branch.erpWarehouseName,
-        confirmWarehouseMismatch,
-        savedMapping: branch.columnMappingJson ?? null,
-        manualMapping,
-        catalog,
-      });
+      let parseResult;
+      try {
+        parseResult = parseErpWorkbook(req.file.buffer, {
+          targetDate: closure.closureDate,
+          expectedWarehouse: branch.erpWarehouseName,
+          confirmWarehouseMismatch,
+          savedMapping: branch.columnMappingJson ?? null,
+          manualMapping,
+          catalog,
+        });
+      } catch (parseErr) {
+        res.status(400).json({
+          error:
+            parseErr instanceof Error
+              ? parseErr.message
+              : 'El archivo Excel/CSV no se pudo leer. Verifica que no esté dañado.',
+        });
+        return;
+      }
 
       if (parseResult.needsColumnMapping) {
         res.status(422).json({
@@ -317,76 +349,139 @@ closureRouter.post(
         return;
       }
 
-      // Save manual mapping for this branch if the cashier confirmed columns
-      if (manualMapping) {
-        await db
-          .update(branches)
-          .set({
-            columnMappingJson: parseResult.resolvedMapping,
-            updatedAt: new Date(),
+      // Perform the full ERP import atomically inside a transaction so partial failures never corrupt totals.
+      // Never steal invoices already belonging to another active day's closure of the same branch.
+      const txResult = await db.transaction(async (tx) => {
+        // Save manual mapping for this branch if the cashier confirmed columns
+        if (manualMapping) {
+          await tx
+            .update(branches)
+            .set({
+              columnMappingJson: parseResult.resolvedMapping,
+              updatedAt: new Date(),
+            })
+            .where(eq(branches.id, branch.id));
+        }
+
+        // Store original ERP file inside PostgreSQL (Railway-safe, no ephemeral disk!)
+        const [importRecord] = await tx
+          .insert(erpImportFiles)
+          .values({
+            closureId: closure.id,
+            branchId: branch.id,
+            uploadedById: req.user!.id,
+            originalFilename: req.file!.originalname.slice(0, 255),
+            mimeType: req.file!.mimetype || 'application/octet-stream',
+            fileSizeBytes: req.file!.size,
+            fileContentBase64: req.file!.buffer.toString('base64'),
+            totalRows: parseResult.totalRowsRead,
+            importedCount: parseResult.importedInvoices.length,
+            ignoredConditionCount: parseResult.ignoredConditionCount,
+            ignoredDateCount: parseResult.ignoredDateCount,
+            unrecognizedPaymentCodesJson: parseResult.unrecognizedPaymentCodes,
+            warehouseMismatchConfirmed: confirmWarehouseMismatch,
           })
-          .where(eq(branches.id, branch.id));
-      }
+          .returning();
 
-      // Store original ERP file inside PostgreSQL (Railway-safe, no ephemeral disk!)
-      const [importRecord] = await db
-        .insert(erpImportFiles)
-        .values({
-          closureId: closure.id,
-          branchId: branch.id,
-          uploadedById: req.user!.id,
-          originalFilename: req.file.originalname.slice(0, 255),
-          mimeType: req.file.mimetype || 'application/octet-stream',
-          fileSizeBytes: req.file.size,
-          fileContentBase64: req.file.buffer.toString('base64'),
-          totalRows: parseResult.totalRowsRead,
-          importedCount: parseResult.importedInvoices.length,
-          ignoredConditionCount: parseResult.ignoredConditionCount,
-          ignoredDateCount: parseResult.ignoredDateCount,
-          unrecognizedPaymentCodesJson: parseResult.unrecognizedPaymentCodes,
-          warehouseMismatchConfirmed: confirmWarehouseMismatch,
-        })
-        .returning();
-
-      // Load existing invoices for this closure to detect missing ones & preserve mixed splits
-      const existingClosureInvoices = await db
-        .select()
-        .from(importedInvoices)
-        .where(and(eq(importedInvoices.closureId, closure.id), isNull(importedInvoices.deletedAt)));
-
-      const incomingKeySet = new Set<string>();
-
-      for (const inv of parseResult.importedInvoices) {
-        const dedupKey = `${inv.voucherType}::${inv.invoiceNumber}`;
-        incomingKeySet.add(dedupKey);
-
-        // Check existing invoice by unique branch key (branchId, voucherType, invoiceNumber)
-        const existingRows = await db
+        // Load existing invoices for this closure to detect missing ones & preserve mixed splits
+        const existingClosureInvoices = await tx
           .select()
           .from(importedInvoices)
-          .where(
-            and(
-              eq(importedInvoices.branchId, branch.id),
-              eq(importedInvoices.voucherType, inv.voucherType),
-              eq(importedInvoices.invoiceNumber, inv.invoiceNumber),
-            ),
-          )
-          .limit(1);
+          .where(and(eq(importedInvoices.closureId, closure.id), isNull(importedInvoices.deletedAt)));
 
-        if (existingRows.length > 0) {
-          const prev = existingRows[0];
-          // Preserve cashier's mixed-payment split if it was already resolved and amount/payment string stayed the same
-          const preserveMixed =
-            prev.isMixed &&
-            prev.mixedResolved &&
-            inv.isMixed &&
-            Number(prev.documentAmount) === inv.documentAmount &&
-            prev.paymentMethodsRaw === inv.paymentMethodsRaw;
+        const incomingKeySet = new Set<string>();
+        let importedActualCount = 0;
+        let skippedOtherDayCount = 0;
+        const skippedOtherDaySamples: string[] = [];
 
-          await db
-            .update(importedInvoices)
-            .set({
+        for (const inv of parseResult.importedInvoices) {
+          const dedupKey = `${inv.voucherType}::${inv.invoiceNumber}`;
+
+          // Check existing invoice by unique branch key (branchId, voucherType, invoiceNumber)
+          const existingRows = await tx
+            .select({
+              invoice: importedInvoices,
+              parentDeletedAt: dailyClosures.deletedAt,
+              parentDate: dailyClosures.closureDate,
+            })
+            .from(importedInvoices)
+            .innerJoin(dailyClosures, eq(importedInvoices.closureId, dailyClosures.id))
+            .where(
+              and(
+                eq(importedInvoices.branchId, branch.id),
+                eq(importedInvoices.voucherType, inv.voucherType),
+                eq(importedInvoices.invoiceNumber, inv.invoiceNumber),
+              ),
+            )
+            .limit(1);
+
+          if (existingRows.length > 0) {
+            const prev = existingRows[0].invoice;
+            const belongsToAnotherActiveClosure =
+              prev.closureId !== closure.id &&
+              prev.deletedAt === null &&
+              existingRows[0].parentDeletedAt === null;
+
+            if (belongsToAnotherActiveClosure) {
+              skippedOtherDayCount++;
+              if (skippedOtherDaySamples.length < 5) {
+                const label = inv.voucherType
+                  ? `${inv.voucherType}-${inv.invoiceNumber}`
+                  : inv.invoiceNumber;
+                skippedOtherDaySamples.push(`${label} (${existingRows[0].parentDate})`);
+              }
+              continue;
+            }
+
+            incomingKeySet.add(dedupKey);
+            importedActualCount++;
+
+            // Preserve cashier's mixed-payment split if already resolved and amount/payment string stayed the same
+            const preserveMixed =
+              prev.closureId === closure.id &&
+              prev.isMixed &&
+              prev.mixedResolved &&
+              inv.isMixed &&
+              Number(prev.documentAmount) === inv.documentAmount &&
+              prev.paymentMethodsRaw === inv.paymentMethodsRaw;
+
+            await tx
+              .update(importedInvoices)
+              .set({
+                closureId: closure.id,
+                invoiceDate: inv.invoiceDate,
+                warehouse: inv.warehouse,
+                customer: inv.customer,
+                seller: inv.seller,
+                creatorUser: inv.creatorUser,
+                paymentCondition: inv.paymentCondition,
+                paymentMethodsRaw: inv.paymentMethodsRaw,
+                parsedMethodsJson: inv.parsedMethods,
+                comment: inv.comment,
+                documentAmount: inv.documentAmount,
+                isMixed: inv.isMixed,
+                mixedResolved: preserveMixed ? true : inv.mixedResolved,
+                cashAmount: preserveMixed ? prev.cashAmount : inv.cashAmount,
+                cardAmount: preserveMixed ? prev.cardAmount : inv.cardAmount,
+                nonCashAmount: preserveMixed ? prev.nonCashAmount : inv.nonCashAmount,
+                mixedAllocationsJson: preserveMixed
+                  ? prev.mixedAllocationsJson
+                  : inv.allocations,
+                missingInLastImport: false,
+                lastImportId: importRecord.id,
+                deletedAt: null,
+                updatedAt: new Date(),
+              })
+              .where(eq(importedInvoices.id, prev.id));
+          } else {
+            incomingKeySet.add(dedupKey);
+            importedActualCount++;
+
+            await tx.insert(importedInvoices).values({
               closureId: closure.id,
+              branchId: branch.id,
+              voucherType: inv.voucherType,
+              invoiceNumber: inv.invoiceNumber,
               invoiceDate: inv.invoiceDate,
               warehouse: inv.warehouse,
               customer: inv.customer,
@@ -398,66 +493,47 @@ closureRouter.post(
               comment: inv.comment,
               documentAmount: inv.documentAmount,
               isMixed: inv.isMixed,
-              mixedResolved: preserveMixed ? true : inv.mixedResolved,
-              cashAmount: preserveMixed ? prev.cashAmount : inv.cashAmount,
-              cardAmount: preserveMixed ? prev.cardAmount : inv.cardAmount,
-              nonCashAmount: preserveMixed ? prev.nonCashAmount : inv.nonCashAmount,
-              mixedAllocationsJson: preserveMixed
-                ? prev.mixedAllocationsJson
-                : inv.allocations,
+              mixedResolved: inv.mixedResolved,
+              cashAmount: inv.cashAmount,
+              cardAmount: inv.cardAmount,
+              nonCashAmount: inv.nonCashAmount,
+              mixedAllocationsJson: inv.allocations,
               missingInLastImport: false,
               lastImportId: importRecord.id,
-              deletedAt: null,
-              updatedAt: new Date(),
+            });
+          }
+        }
+
+        // Mark previously imported invoices in this closure that are absent in this upload (never delete them!)
+        let missingCount = 0;
+        for (const prev of existingClosureInvoices) {
+          const prevKey = `${prev.voucherType}::${prev.invoiceNumber}`;
+          if (!incomingKeySet.has(prevKey)) {
+            missingCount++;
+            await tx
+              .update(importedInvoices)
+              .set({ missingInLastImport: true, updatedAt: new Date() })
+              .where(eq(importedInvoices.id, prev.id));
+          }
+        }
+
+        if (missingCount > 0 || importedActualCount !== parseResult.importedInvoices.length) {
+          await tx
+            .update(erpImportFiles)
+            .set({
+              importedCount: importedActualCount,
+              missingFromPreviousCount: missingCount,
             })
-            .where(eq(importedInvoices.id, prev.id));
-        } else {
-          await db.insert(importedInvoices).values({
-            closureId: closure.id,
-            branchId: branch.id,
-            voucherType: inv.voucherType,
-            invoiceNumber: inv.invoiceNumber,
-            invoiceDate: inv.invoiceDate,
-            warehouse: inv.warehouse,
-            customer: inv.customer,
-            seller: inv.seller,
-            creatorUser: inv.creatorUser,
-            paymentCondition: inv.paymentCondition,
-            paymentMethodsRaw: inv.paymentMethodsRaw,
-            parsedMethodsJson: inv.parsedMethods,
-            comment: inv.comment,
-            documentAmount: inv.documentAmount,
-            isMixed: inv.isMixed,
-            mixedResolved: inv.mixedResolved,
-            cashAmount: inv.cashAmount,
-            cardAmount: inv.cardAmount,
-            nonCashAmount: inv.nonCashAmount,
-            mixedAllocationsJson: inv.allocations,
-            missingInLastImport: false,
-            lastImportId: importRecord.id,
-          });
+            .where(eq(erpImportFiles.id, importRecord.id));
         }
-      }
 
-      // Mark previously imported invoices in this closure that are absent in this upload (never delete them!)
-      let missingCount = 0;
-      for (const prev of existingClosureInvoices) {
-        const prevKey = `${prev.voucherType}::${prev.invoiceNumber}`;
-        if (!incomingKeySet.has(prevKey)) {
-          missingCount++;
-          await db
-            .update(importedInvoices)
-            .set({ missingInLastImport: true, updatedAt: new Date() })
-            .where(eq(importedInvoices.id, prev.id));
-        }
-      }
-
-      if (missingCount > 0) {
-        await db
-          .update(erpImportFiles)
-          .set({ missingFromPreviousCount: missingCount })
-          .where(eq(erpImportFiles.id, importRecord.id));
-      }
+        return {
+          importedActualCount,
+          missingCount,
+          skippedOtherDayCount,
+          skippedOtherDaySamples,
+        };
+      });
 
       await recalculateClosureAndCascade(closure.id);
 
@@ -472,10 +548,12 @@ closureRouter.post(
         details: {
           filename: req.file.originalname,
           totalRows: parseResult.totalRowsRead,
-          importedCount: parseResult.importedInvoices.length,
+          importedCount: txResult.importedActualCount,
           ignoredConditionCount: parseResult.ignoredConditionCount,
           ignoredDateCount: parseResult.ignoredDateCount,
-          missingCount,
+          missingCount: txResult.missingCount,
+          skippedOtherDayCount: txResult.skippedOtherDayCount,
+          duplicateInFileCount: parseResult.duplicateInFileCount ?? 0,
           unrecognizedPaymentCodes: parseResult.unrecognizedPaymentCodes,
         },
         ipAddress: getClientIp(req),
@@ -487,10 +565,13 @@ closureRouter.post(
         importSummary: {
           filename: req.file.originalname,
           totalRows: parseResult.totalRowsRead,
-          importedCount: parseResult.importedInvoices.length,
+          importedCount: txResult.importedActualCount,
           ignoredConditionCount: parseResult.ignoredConditionCount,
           ignoredDateCount: parseResult.ignoredDateCount,
-          missingFromPreviousCount: missingCount,
+          missingFromPreviousCount: txResult.missingCount,
+          skippedOtherDayCount: txResult.skippedOtherDayCount,
+          skippedOtherDaySamples: txResult.skippedOtherDaySamples,
+          duplicateInFileCount: parseResult.duplicateInFileCount ?? 0,
           unrecognizedPaymentCodes: parseResult.unrecognizedPaymentCodes,
         },
       });
@@ -507,11 +588,19 @@ closureRouter.post(
  */
 closureRouter.put('/:id/invoices/:invoiceId/mixed', requireAuth, async (req: AuthRequest, res) => {
   try {
-    const closureId = Number(req.params['id']);
-    const invoiceId = Number(req.params['invoiceId']);
-    const { errorStatus, errorMsg, closure } = await loadClosureWithAuth(req, closureId);
+    const invoiceId = parsePositiveInt(req.params['invoiceId']);
+    if (!invoiceId) {
+      res.status(400).json({ error: 'Identificador de factura inválido.' });
+      return;
+    }
+    const { errorStatus, errorMsg, closure } = await loadClosureWithAuth(req, req.params['id']);
     if (!closure) {
       res.status(errorStatus).json({ error: errorMsg });
+      return;
+    }
+
+    if (req.user!.role === 'reviewer') {
+      res.status(403).json({ error: 'El receptor no puede modificar pagos mixtos.' });
       return;
     }
 
@@ -600,10 +689,13 @@ closureRouter.put('/:id/invoices/:invoiceId/mixed', requireAuth, async (req: Aut
  */
 closureRouter.post('/:id/receipts', requireAuth, async (req: AuthRequest, res) => {
   try {
-    const closureId = Number(req.params['id']);
-    const { errorStatus, errorMsg, closure } = await loadClosureWithAuth(req, closureId);
+    const { errorStatus, errorMsg, closure } = await loadClosureWithAuth(req, req.params['id']);
     if (!closure) {
       res.status(errorStatus).json({ error: errorMsg });
+      return;
+    }
+    if (req.user!.role === 'reviewer') {
+      res.status(403).json({ error: 'El receptor no puede registrar recibos de caja.' });
       return;
     }
     if (closure.status === 'closed') {
@@ -612,7 +704,7 @@ closureRouter.post('/:id/receipts', requireAuth, async (req: AuthRequest, res) =
     }
 
     const receiptType = req.body?.receiptType === 'card' ? 'card' : 'cash';
-    const receiptNumber = String(req.body?.receiptNumber ?? '').trim();
+    const receiptNumber = String(req.body?.receiptNumber ?? '').trim().slice(0, 60);
     const amount = parseColombianNumber(req.body?.amount);
     const note = String(req.body?.note ?? '').trim().slice(0, 200);
 
@@ -662,9 +754,12 @@ closureRouter.post('/:id/receipts', requireAuth, async (req: AuthRequest, res) =
 
 closureRouter.delete('/:id/receipts/:receiptId', requireAuth, async (req: AuthRequest, res) => {
   try {
-    const closureId = Number(req.params['id']);
-    const receiptId = Number(req.params['receiptId']);
-    const { errorStatus, errorMsg, closure } = await loadClosureWithAuth(req, closureId);
+    const receiptId = parsePositiveInt(req.params['receiptId']);
+    if (!receiptId) {
+      res.status(400).json({ error: 'Identificador de recibo inválido.' });
+      return;
+    }
+    const { errorStatus, errorMsg, closure } = await loadClosureWithAuth(req, req.params['id']);
     if (!closure) {
       res.status(errorStatus).json({ error: errorMsg });
       return;
@@ -709,10 +804,13 @@ closureRouter.delete('/:id/receipts/:receiptId', requireAuth, async (req: AuthRe
  */
 closureRouter.post('/:id/credit-notes', requireAuth, async (req: AuthRequest, res) => {
   try {
-    const closureId = Number(req.params['id']);
-    const { errorStatus, errorMsg, closure } = await loadClosureWithAuth(req, closureId);
+    const { errorStatus, errorMsg, closure } = await loadClosureWithAuth(req, req.params['id']);
     if (!closure) {
       res.status(errorStatus).json({ error: errorMsg });
+      return;
+    }
+    if (req.user!.role === 'reviewer') {
+      res.status(403).json({ error: 'El receptor no puede registrar notas crédito.' });
       return;
     }
     if (closure.status === 'closed') {
@@ -720,7 +818,7 @@ closureRouter.post('/:id/credit-notes', requireAuth, async (req: AuthRequest, re
       return;
     }
 
-    const noteNumber = String(req.body?.noteNumber ?? '').trim();
+    const noteNumber = String(req.body?.noteNumber ?? '').trim().slice(0, 60);
     const concept = String(req.body?.concept ?? '').trim().slice(0, 250);
     const amount = parseColombianNumber(req.body?.amount);
 
@@ -769,9 +867,12 @@ closureRouter.post('/:id/credit-notes', requireAuth, async (req: AuthRequest, re
 
 closureRouter.delete('/:id/credit-notes/:noteId', requireAuth, async (req: AuthRequest, res) => {
   try {
-    const closureId = Number(req.params['id']);
-    const noteId = Number(req.params['noteId']);
-    const { errorStatus, errorMsg, closure } = await loadClosureWithAuth(req, closureId);
+    const noteId = parsePositiveInt(req.params['noteId']);
+    if (!noteId) {
+      res.status(400).json({ error: 'Identificador de nota crédito inválido.' });
+      return;
+    }
+    const { errorStatus, errorMsg, closure } = await loadClosureWithAuth(req, req.params['id']);
     if (!closure) {
       res.status(errorStatus).json({ error: errorMsg });
       return;
@@ -816,10 +917,13 @@ closureRouter.delete('/:id/credit-notes/:noteId', requireAuth, async (req: AuthR
  */
 closureRouter.post('/:id/consignments', requireAuth, async (req: AuthRequest, res) => {
   try {
-    const closureId = Number(req.params['id']);
-    const { errorStatus, errorMsg, closure } = await loadClosureWithAuth(req, closureId);
+    const { errorStatus, errorMsg, closure } = await loadClosureWithAuth(req, req.params['id']);
     if (!closure) {
       res.status(errorStatus).json({ error: errorMsg });
+      return;
+    }
+    if (req.user!.role === 'reviewer') {
+      res.status(403).json({ error: 'El receptor no puede registrar consignaciones.' });
       return;
     }
     if (closure.status === 'closed') {
@@ -880,9 +984,12 @@ closureRouter.delete(
   requireAuth,
   async (req: AuthRequest, res) => {
     try {
-      const closureId = Number(req.params['id']);
-      const consignmentId = Number(req.params['consignmentId']);
-      const { errorStatus, errorMsg, closure } = await loadClosureWithAuth(req, closureId);
+      const consignmentId = parsePositiveInt(req.params['consignmentId']);
+      if (!consignmentId) {
+        res.status(400).json({ error: 'Identificador de consignación inválido.' });
+        return;
+      }
+      const { errorStatus, errorMsg, closure } = await loadClosureWithAuth(req, req.params['id']);
       if (!closure) {
         res.status(errorStatus).json({ error: errorMsg });
         return;
@@ -930,10 +1037,13 @@ closureRouter.delete(
  */
 closureRouter.put('/:id/responsible', requireAuth, async (req: AuthRequest, res) => {
   try {
-    const closureId = Number(req.params['id']);
-    const { errorStatus, errorMsg, closure } = await loadClosureWithAuth(req, closureId);
+    const { errorStatus, errorMsg, closure } = await loadClosureWithAuth(req, req.params['id']);
     if (!closure) {
       res.status(errorStatus).json({ error: errorMsg });
+      return;
+    }
+    if (req.user!.role === 'reviewer') {
+      res.status(403).json({ error: 'El receptor no puede editar la persona responsable.' });
       return;
     }
     if (closure.status === 'closed') {
@@ -1008,10 +1118,13 @@ closureRouter.post('/:id/comments', requireAuth, async (req: AuthRequest, res) =
  */
 closureRouter.post('/:id/close', requireAuth, async (req: AuthRequest, res) => {
   try {
-    const closureId = Number(req.params['id']);
-    const { errorStatus, errorMsg, closure } = await loadClosureWithAuth(req, closureId);
+    const { errorStatus, errorMsg, closure } = await loadClosureWithAuth(req, req.params['id']);
     if (!closure) {
       res.status(errorStatus).json({ error: errorMsg });
+      return;
+    }
+    if (req.user!.role === 'reviewer') {
+      res.status(403).json({ error: 'El receptor no puede cerrar el día; usa Marcar Revisado o Devolver.' });
       return;
     }
 

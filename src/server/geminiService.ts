@@ -105,8 +105,8 @@ export async function analyzeClosuresWithGemini(params: {
       ? `Analiza el consolidado multisede de Copaques para la fecha ${params.referenceDate} y su contexto reciente:\n${JSON.stringify(params.dataPayload)}`
       : `Analiza el historial reciente de la sede hasta la fecha ${params.referenceDate}:\n${JSON.stringify(params.dataPayload)}`;
 
-  try {
-    const interaction = await ai.interactions.create({
+  const callOnce = async () =>
+    ai.interactions.create({
       model,
       system_instruction: systemInstruction,
       input: userPrompt,
@@ -117,6 +117,21 @@ export async function analyzeClosuresWithGemini(params: {
         schema: FINDINGS_SCHEMA,
       },
     });
+
+  try {
+    let interaction;
+    try {
+      interaction = await callOnce();
+    } catch (firstErr) {
+      const status = (firstErr as { status?: number })?.status;
+      // Retry once on transient network or 5xx errors
+      if (!status || status >= 500 || status === 429) {
+        await new Promise((r) => setTimeout(r, 800));
+        interaction = await callOnce();
+      } else {
+        throw firstErr;
+      }
+    }
 
     const rawText = interaction.output_text?.trim();
     if (!rawText) {
@@ -153,12 +168,21 @@ export async function analyzeClosuresWithGemini(params: {
     };
   } catch (error) {
     console.error('Error al consultar Gemini:', error);
+    const status = (error as { status?: number })?.status;
+    let errorMessage =
+      'No fue posible obtener el análisis de IA en este momento. El cuadre de caja continúa operando con normalidad.';
+    if (status === 400 || status === 401 || status === 403) {
+      errorMessage =
+        'La clave GEMINI_API_KEY configurada no es válida o no tiene permisos para este modelo. El cuadre sigue operando normalmente.';
+    } else if (status === 429) {
+      errorMessage =
+        'Se alcanzó temporalmente el límite de consultas de IA. Intenta de nuevo en unos minutos.';
+    }
     return {
       available: false,
       model,
       findings: [],
-      errorMessage:
-        'No fue posible obtener el análisis de IA en este momento. El cuadre de caja continúa operando con normalidad.',
+      errorMessage,
     };
   }
 }

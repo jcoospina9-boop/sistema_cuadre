@@ -163,7 +163,27 @@ export function parseColombianNumber(raw: unknown): number | null {
   const parsed = Number(normalized);
   if (!Number.isFinite(parsed)) return null;
   const rounded = Math.round(parsed);
+  // Prevent accidental 20-digit typos from overflowing BIGINT / safe integer math
+  if (Math.abs(rounded) > 999_999_999_999) return null;
   return negative ? -rounded : rounded;
+}
+
+/**
+ * Verifies a YYYY-MM-DD string represents an actual calendar date (rejects e.g. 2026-02-31).
+ */
+export function isValidIsoDate(value: string): boolean {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value.trim());
+  if (!match) return false;
+  const y = Number(match[1]);
+  const m = Number(match[2]);
+  const d = Number(match[3]);
+  if (y < 2000 || y > 2100 || m < 1 || m > 12 || d < 1 || d > 31) return false;
+  const utc = new Date(Date.UTC(y, m - 1, d));
+  return (
+    utc.getUTCFullYear() === y &&
+    utc.getUTCMonth() === m - 1 &&
+    utc.getUTCDate() === d
+  );
 }
 
 /**
@@ -184,7 +204,8 @@ export function parseErpDateToBogotaIso(raw: unknown): string | null {
     const y = d.getUTCFullYear();
     const m = String(d.getUTCMonth() + 1).padStart(2, '0');
     const day = String(d.getUTCDate()).padStart(2, '0');
-    return `${y}-${m}-${day}`;
+    const iso = `${y}-${m}-${day}`;
+    return isValidIsoDate(iso) ? iso : null;
   }
 
   const str = String(raw).trim();
@@ -202,8 +223,9 @@ export function parseErpDateToBogotaIso(raw: unknown): string | null {
     const y = Number(isoMatch[1]);
     const m = Number(isoMatch[2]);
     const d = Number(isoMatch[3]);
-    if (m >= 1 && m <= 12 && d >= 1 && d <= 31) {
-      return `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+    const candidate = `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+    if (isValidIsoDate(candidate)) {
+      return candidate;
     }
   }
 
@@ -214,14 +236,11 @@ export function parseErpDateToBogotaIso(raw: unknown): string | null {
     const m = Number(coMatch[2]);
     let y = Number(coMatch[3]);
     if (y < 100) y += 2000;
-    if (m >= 1 && m <= 12 && d >= 1 && d <= 31) {
-      return `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+    const candidate = `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+    if (isValidIsoDate(candidate)) {
+      return candidate;
     }
   }
 
   return null;
-}
-
-export function isValidIsoDate(value: string): boolean {
-  return /^\d{4}-\d{2}-\d{2}$/.test(value);
 }

@@ -14,6 +14,9 @@ export const createPool = (): Pool => {
   if (!global._postgresPool) {
     let config: PoolConfig;
 
+    const connectionUrl =
+      process.env['DATABASE_URL']?.trim() || process.env['DATABASE_PRIVATE_URL']?.trim();
+
     if (process.env['SQL_HOST']) {
       config = {
         host: process.env['SQL_HOST'],
@@ -23,15 +26,25 @@ export const createPool = (): Pool => {
         max: 10,
         connectionTimeoutMillis: 15000,
       };
-    } else if (process.env['DATABASE_URL']) {
-      const useSsl =
-        process.env['PGSSLMODE'] !== 'disable' &&
-        (process.env['NODE_ENV'] === 'production' ||
-          process.env['DATABASE_URL'].includes('railway.app') ||
-          process.env['DATABASE_URL'].includes('sslmode=require'));
+    } else if (connectionUrl) {
+      const lowerUrl = connectionUrl.toLowerCase();
+      const disableSsl =
+        process.env['PGSSLMODE'] === 'disable' ||
+        lowerUrl.includes('sslmode=disable') ||
+        lowerUrl.includes('.railway.internal') ||
+        lowerUrl.includes('@localhost') ||
+        lowerUrl.includes('@127.0.0.1');
+
+      const forceSsl =
+        process.env['PGSSLMODE'] === 'require' ||
+        lowerUrl.includes('sslmode=require') ||
+        lowerUrl.includes('.proxy.rlwy.net') ||
+        lowerUrl.includes('.railway.app');
+
+      const useSsl = !disableSsl && (forceSsl || process.env['NODE_ENV'] === 'production');
 
       config = {
-        connectionString: process.env['DATABASE_URL'],
+        connectionString: connectionUrl,
         ssl: useSsl ? { rejectUnauthorized: false } : false,
         max: 10,
         connectionTimeoutMillis: 15000,

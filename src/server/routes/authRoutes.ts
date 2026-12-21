@@ -218,6 +218,18 @@ authRouter.post('/login', async (req, res) => {
     });
   } catch (error) {
     console.error('Error al iniciar sesión:', error);
+    const hasDbEnv = Boolean(
+      process.env['SQL_HOST'] ||
+        process.env['DATABASE_URL']?.trim() ||
+        process.env['DATABASE_PRIVATE_URL']?.trim(),
+    );
+    if (!hasDbEnv) {
+      res.status(503).json({
+        error:
+          'Falta conectar PostgreSQL: agrega la variable DATABASE_URL en Railway apuntando a tu base de datos.',
+      });
+      return;
+    }
     res.status(500).json({ error: 'Error interno al iniciar sesión.' });
   }
 });

@@ -21,6 +21,25 @@ export interface ConsolidatedRowForExport {
   responsiblePerson: string;
 }
 
+const FORMULA_PREFIX_RE = /^[=+\-@\t\r]/;
+
+export function sanitizeSpreadsheetCell(value: unknown): unknown {
+  if (typeof value !== 'string') return value;
+  const trimmedStart = value.trimStart();
+  if (trimmedStart.length > 0 && FORMULA_PREFIX_RE.test(trimmedStart)) {
+    return `'${value}`;
+  }
+  return value;
+}
+
+function sanitizeRow(row: Record<string, unknown>): Record<string, unknown> {
+  const safe: Record<string, unknown> = {};
+  for (const [key, val] of Object.entries(row)) {
+    safe[key] = sanitizeSpreadsheetCell(val);
+  }
+  return safe;
+}
+
 export function buildConsolidatedExcelBuffer(
   date: string,
   rows: ConsolidatedRowForExport[],
@@ -44,8 +63,8 @@ export function buildConsolidatedExcelBuffer(
   ];
 
   const dataRows = rows.map((r) => [
-    r.branchName,
-    r.erpWarehouseName,
+    sanitizeSpreadsheetCell(r.branchName),
+    sanitizeSpreadsheetCell(r.erpWarehouseName),
     r.closureDate,
     r.cashSales,
     r.cardSales,
@@ -56,9 +75,9 @@ export function buildConsolidatedExcelBuffer(
     r.cashToConsign,
     r.consignedTotal,
     r.difference,
-    r.statusLabel,
-    r.reviewStatusLabel,
-    r.responsiblePerson,
+    sanitizeSpreadsheetCell(r.statusLabel),
+    sanitizeSpreadsheetCell(r.reviewStatusLabel),
+    sanitizeSpreadsheetCell(r.responsiblePerson),
   ]);
 
   const totalsRow = [
@@ -120,7 +139,9 @@ export function buildBackupWorkbook(
 
   if (format === 'csv') {
     const ws = XLSX.utils.json_to_sheet(
-      datasets.closures.length > 0 ? datasets.closures : [{ mensaje: 'Sin registros en el rango' }],
+      datasets.closures.length > 0
+        ? datasets.closures.map(sanitizeRow)
+        : [{ mensaje: 'Sin registros en el rango' }],
     );
     const csv = XLSX.utils.sheet_to_csv(ws);
     return Buffer.from('\uFEFF' + csv, 'utf8');
@@ -136,7 +157,7 @@ export function buildBackupWorkbook(
 
   for (const [name, rows] of sheets) {
     const ws = XLSX.utils.json_to_sheet(
-      rows.length > 0 ? rows : [{ informacion: 'Sin registros' }],
+      rows.length > 0 ? rows.map(sanitizeRow) : [{ informacion: 'Sin registros' }],
     );
     XLSX.utils.book_append_sheet(wb, ws, name);
   }
@@ -147,7 +168,7 @@ export function buildBackupWorkbook(
 
 function rowsToUtf8Csv(rows: Record<string, unknown>[]): string {
   const ws = XLSX.utils.json_to_sheet(
-    rows.length > 0 ? rows : [{ informacion: 'Sin registros' }],
+    rows.length > 0 ? rows.map(sanitizeRow) : [{ informacion: 'Sin registros' }],
   );
   return '\uFEFF' + XLSX.utils.sheet_to_csv(ws);
 }

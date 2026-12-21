@@ -168,7 +168,7 @@ export async function generateDailyReportPdf(detail: ClosureDetail): Promise<Buf
     };
 
     const drawSectionHeader = (title: string) => {
-      ensureSpace(26);
+      ensureSpace(46);
       doc
         .rect(leftX, y, pageWidth, 20)
         .fillAndStroke(HEADER_BLUE, BORDER);
@@ -176,7 +176,7 @@ export async function generateDailyReportPdf(detail: ClosureDetail): Promise<Buf
         .font('Helvetica-Bold')
         .fontSize(9.5)
         .fillColor(NAVY)
-        .text(title, leftX + 8, y + 5, { width: pageWidth - 16 });
+        .text(title, leftX + 8, y + 5, { width: pageWidth - 16, lineBreak: false, ellipsis: true });
       y += 20;
     };
 
@@ -196,7 +196,7 @@ export async function generateDailyReportPdf(detail: ClosureDetail): Promise<Buf
         .font(options?.bold ? 'Helvetica-Bold' : 'Helvetica')
         .fontSize(9.5)
         .fillColor(TEXT_DARK)
-        .text(label, leftX + 8, y + 5, { width: pageWidth - 150 });
+        .text(label, leftX + 8, y + 5, { width: pageWidth - 150, lineBreak: false, ellipsis: true });
       doc
         .font(options?.bold ? 'Helvetica-Bold' : 'Helvetica')
         .fontSize(9.5)
@@ -204,6 +204,7 @@ export async function generateDailyReportPdf(detail: ClosureDetail): Promise<Buf
         .text(value, leftX + pageWidth - 142, y + 5, {
           width: 134,
           align: 'right',
+          lineBreak: false,
         });
       y += rowH;
     };
@@ -214,22 +215,24 @@ export async function generateDailyReportPdf(detail: ClosureDetail): Promise<Buf
       drawKeyValueRow('Sin notas crédito registradas en esta fecha', formatCOP(0));
     } else {
       // Sub-header
+      ensureSpace(38);
       doc.rect(leftX, y, pageWidth, 18).fillAndStroke('#F1F5F9', BORDER);
       doc.font('Helvetica-Bold').fontSize(8.5).fillColor(TEXT_MUTED);
-      doc.text('N° Nota Crédito', leftX + 8, y + 5, { width: 95 });
-      doc.text('Concepto', leftX + 108, y + 5, { width: 300 });
-      doc.text('Valor', leftX + pageWidth - 110, y + 5, { width: 102, align: 'right' });
+      doc.text('N° Nota Crédito', leftX + 8, y + 5, { width: 95, lineBreak: false });
+      doc.text('Concepto', leftX + 108, y + 5, { width: 300, lineBreak: false });
+      doc.text('Valor', leftX + pageWidth - 110, y + 5, { width: 102, align: 'right', lineBreak: false });
       y += 18;
 
       for (const nc of detail.creditNotes) {
         ensureSpace(19);
         doc.rect(leftX, y, pageWidth, 19).strokeColor(BORDER).lineWidth(0.5).stroke();
         doc.font('Helvetica').fontSize(9).fillColor(TEXT_DARK);
-        doc.text(nc.noteNumber, leftX + 8, y + 5, { width: 95 });
-        doc.text(nc.concept.slice(0, 75), leftX + 108, y + 5, { width: 300 });
+        doc.text(nc.noteNumber, leftX + 8, y + 5, { width: 95, lineBreak: false, ellipsis: true });
+        doc.text(nc.concept, leftX + 108, y + 5, { width: 300, lineBreak: false, ellipsis: true });
         doc.text(formatCOP(Number(nc.amount)), leftX + pageWidth - 110, y + 5, {
           width: 102,
           align: 'right',
+          lineBreak: false,
         });
         y += 19;
       }
@@ -278,12 +281,13 @@ export async function generateDailyReportPdf(detail: ClosureDetail): Promise<Buf
 
     // 3. CONSIGNADO EN (CELTA)
     drawSectionHeader('CONSIGNADO EN');
+    ensureSpace(38);
     doc.rect(leftX, y, pageWidth, 18).fillAndStroke('#F1F5F9', BORDER);
     doc.font('Helvetica-Bold').fontSize(8.5).fillColor(TEXT_MUTED);
-    doc.text('Fecha', leftX + 8, y + 5, { width: 90 });
-    doc.text('Destino', leftX + 102, y + 5, { width: 110 });
-    doc.text('Referencia', leftX + 216, y + 5, { width: 195 });
-    doc.text('Valor', leftX + pageWidth - 110, y + 5, { width: 102, align: 'right' });
+    doc.text('Fecha', leftX + 8, y + 5, { width: 90, lineBreak: false });
+    doc.text('Destino', leftX + 102, y + 5, { width: 110, lineBreak: false });
+    doc.text('Referencia', leftX + 216, y + 5, { width: 195, lineBreak: false });
+    doc.text('Valor', leftX + pageWidth - 110, y + 5, { width: 102, align: 'right', lineBreak: false });
     y += 18;
 
     if (detail.consignments.length === 0) {
@@ -295,6 +299,7 @@ export async function generateDailyReportPdf(detail: ClosureDetail): Promise<Buf
         .fillColor(TEXT_MUTED)
         .text('Sin consignaciones registradas a Celta', leftX + 8, y + 5, {
           width: pageWidth - 16,
+          lineBreak: false,
         });
       y += 20;
     } else {
@@ -302,12 +307,13 @@ export async function generateDailyReportPdf(detail: ClosureDetail): Promise<Buf
         ensureSpace(19);
         doc.rect(leftX, y, pageWidth, 19).strokeColor(BORDER).lineWidth(0.5).stroke();
         doc.font('Helvetica').fontSize(9).fillColor(TEXT_DARK);
-        doc.text(formatShortDateCO(c.consignmentDate), leftX + 8, y + 5, { width: 90 });
-        doc.text(c.destination || 'Celta', leftX + 102, y + 5, { width: 110 });
-        doc.text((c.reference || '—').slice(0, 40), leftX + 216, y + 5, { width: 195 });
+        doc.text(formatShortDateCO(c.consignmentDate), leftX + 8, y + 5, { width: 90, lineBreak: false });
+        doc.text(c.destination || 'Celta', leftX + 102, y + 5, { width: 110, lineBreak: false, ellipsis: true });
+        doc.text(c.reference || '—', leftX + 216, y + 5, { width: 195, lineBreak: false, ellipsis: true });
         doc.text(formatCOP(Number(c.amount)), leftX + pageWidth - 110, y + 5, {
           width: 102,
           align: 'right',
+          lineBreak: false,
         });
         y += 19;
       }
@@ -332,7 +338,7 @@ export async function generateDailyReportPdf(detail: ClosureDetail): Promise<Buf
 
     y += 14;
 
-    // 4. NOTAS ADICIONALES (yellow box)
+    // 4. NOTAS ADICIONALES (yellow box — paginates safely when comments are long)
     const commentLines =
       detail.comments.length > 0
         ? detail.comments.map((c) => {
@@ -342,32 +348,64 @@ export async function generateDailyReportPdf(detail: ClosureDetail): Promise<Buf
                 : c.commentType === 'reopen_note'
                   ? '[Reapertura] '
                   : '';
-            return `• ${prefix}${c.authorDisplayName}: ${c.body}`;
+            const cleanBody = String(c.body ?? '').replace(/\s+/g, ' ').trim();
+            return `• ${prefix}${c.authorDisplayName}: ${cleanBody}`;
           })
         : ['Sin observaciones adicionales registradas para este día.'];
 
-    const notesText = commentLines.join('\n');
     doc.font('Helvetica').fontSize(9);
-    const notesTextHeight = doc.heightOfString(notesText, { width: pageWidth - 20 });
-    const boxHeight = Math.max(54, notesTextHeight + 30);
+    const maxBoxBodyHeight = doc.page.height - 150;
+    const chunksOfLines: string[][] = [];
+    let currentChunk: string[] = [];
+    let currentHeight = 0;
 
-    ensureSpace(boxHeight + 60);
+    for (const line of commentLines) {
+      const safeLine = line.length > 900 ? `${line.slice(0, 897)}...` : line;
+      const h = doc.heightOfString(safeLine, { width: pageWidth - 20 }) + 3;
+      if (currentChunk.length > 0 && currentHeight + h > maxBoxBodyHeight) {
+        chunksOfLines.push(currentChunk);
+        currentChunk = [safeLine];
+        currentHeight = h;
+      } else {
+        currentChunk.push(safeLine);
+        currentHeight += h;
+      }
+    }
+    if (currentChunk.length > 0) {
+      chunksOfLines.push(currentChunk);
+    }
 
-    doc
-      .rect(leftX, y, pageWidth, boxHeight)
-      .fillAndStroke(YELLOW_BG, YELLOW_BORDER);
-    doc
-      .font('Helvetica-Bold')
-      .fontSize(9)
-      .fillColor('#854D0E')
-      .text('NOTAS ADICIONALES', leftX + 10, y + 7, { width: pageWidth - 20 });
-    doc
-      .font('Helvetica')
-      .fontSize(9)
-      .fillColor(TEXT_DARK)
-      .text(notesText, leftX + 10, y + 22, { width: pageWidth - 20 });
+    chunksOfLines.forEach((chunk, chunkIdx) => {
+      const chunkText = chunk.join('\n');
+      doc.font('Helvetica').fontSize(9);
+      const textH = doc.heightOfString(chunkText, { width: pageWidth - 20 });
+      const boxHeight = Math.max(54, textH + 30);
 
-    y += boxHeight + 16;
+      ensureSpace(boxHeight + 16);
+
+      doc
+        .rect(leftX, y, pageWidth, boxHeight)
+        .fillAndStroke(YELLOW_BG, YELLOW_BORDER);
+      doc
+        .font('Helvetica-Bold')
+        .fontSize(9)
+        .fillColor('#854D0E')
+        .text(
+          chunkIdx === 0 ? 'NOTAS ADICIONALES' : 'NOTAS ADICIONALES (continuación)',
+          leftX + 10,
+          y + 7,
+          { width: pageWidth - 20, lineBreak: false },
+        );
+      doc
+        .font('Helvetica')
+        .fontSize(9)
+        .fillColor(TEXT_DARK)
+        .text(chunkText, leftX + 10, y + 22, { width: pageWidth - 20 });
+
+      y += boxHeight + 12;
+    });
+
+    y += 4;
 
     // 5. PERSONA RESPONSABLE Y ESTADO DE REVISIÓN
     ensureSpace(58);
@@ -378,13 +416,15 @@ export async function generateDailyReportPdf(detail: ClosureDetail): Promise<Buf
       .font('Helvetica-Bold')
       .fontSize(8)
       .fillColor(TEXT_MUTED)
-      .text('PERSONA RESPONSABLE', leftX + 8, y + 6, { width: halfW - 16 });
+      .text('PERSONA RESPONSABLE', leftX + 8, y + 6, { width: halfW - 16, lineBreak: false });
     doc
       .font('Helvetica-Bold')
       .fontSize(10.5)
       .fillColor(TEXT_DARK)
       .text(detail.closure.responsiblePerson || 'Sin especificar', leftX + 8, y + 22, {
         width: halfW - 16,
+        lineBreak: false,
+        ellipsis: true,
       });
 
     const rightBoxX = leftX + halfW + 12;
@@ -393,13 +433,15 @@ export async function generateDailyReportPdf(detail: ClosureDetail): Promise<Buf
       .font('Helvetica-Bold')
       .fontSize(8)
       .fillColor(TEXT_MUTED)
-      .text('ESTADO DE REVISIÓN', rightBoxX + 8, y + 6, { width: halfW - 16 });
+      .text('ESTADO DE REVISIÓN', rightBoxX + 8, y + 6, { width: halfW - 16, lineBreak: false });
     doc
       .font('Helvetica-Bold')
       .fontSize(10.5)
       .fillColor(NAVY)
       .text(`${closureLabel} — ${reviewLabel}`, rightBoxX + 8, y + 22, {
         width: halfW - 16,
+        lineBreak: false,
+        ellipsis: true,
       });
 
     doc.end();

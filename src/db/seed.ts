@@ -1,5 +1,6 @@
 import bcrypt from 'bcryptjs';
 import { eq } from 'drizzle-orm';
+import { runRailwayAutoMigrations } from './autoMigrate.ts';
 import { db } from './index.ts';
 import { appSettings, branches, paymentMethodCatalog, users } from './schema.ts';
 
@@ -41,6 +42,8 @@ export function ensureSeeded(): Promise<void> {
 }
 
 export async function runSeed(): Promise<void> {
+  await runRailwayAutoMigrations();
+
   for (const b of DEFAULT_BRANCHES) {
     await db
       .insert(branches)

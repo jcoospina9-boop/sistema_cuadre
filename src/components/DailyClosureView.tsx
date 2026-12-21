@@ -113,6 +113,7 @@ export function DailyClosureView({
   const [responsible, setResponsible] = useState('');
   const [commentBody, setCommentBody] = useState('');
   const [actionLoading, setActionLoading] = useState(false);
+  const [savingManual, setSavingManual] = useState(false);
   const [returnModalOpen, setReturnModalOpen] = useState(false);
   const [returnComment, setReturnComment] = useState('');
   const [reopenModalOpen, setReopenModalOpen] = useState(false);
@@ -121,12 +122,14 @@ export function DailyClosureView({
   // Gemini AI insights
   const [insights, setInsights] = useState<GeminiAnalysisResult | null>(null);
   const [loadingInsights, setLoadingInsights] = useState(false);
+  const requestSeqRef = useRef(0);
 
   useEffect(() => {
     setConsDate(date);
   }, [date]);
 
   const loadClosure = async () => {
+    const seq = ++requestSeqRef.current;
     setLoading(true);
     setError(null);
     setInsights(null);
@@ -134,6 +137,7 @@ export function DailyClosureView({
       const data = await apiFetch<ClosureDetailResponse>(
         `/api/closures/daily?branchId=${branchId}&date=${encodeURIComponent(date)}`,
       );
+      if (seq !== requestSeqRef.current) return;
       setDetail(data);
       setResponsible(data.closure.responsiblePerson || (user.role === 'cashier' ? user.fullName : ''));
       // Pre-fill mixed inputs from existing allocations
@@ -152,9 +156,12 @@ export function DailyClosureView({
       }
       setMixedInputs(initialMixed);
     } catch (err) {
+      if (seq !== requestSeqRef.current) return;
       setError(err instanceof Error ? err.message : 'No fue posible cargar el cuadre del día.');
     } finally {
-      setLoading(false);
+      if (seq === requestSeqRef.current) {
+        setLoading(false);
+      }
     }
   };
 
@@ -191,6 +198,9 @@ export function DailyClosureView({
           ignoredConditionCount: number;
           ignoredDateCount: number;
           missingFromPreviousCount: number;
+          skippedOtherDayCount?: number;
+          skippedOtherDaySamples?: string[];
+          duplicateInFileCount?: number;
           unrecognizedPaymentCodes: string[];
         };
       }>(`/api/closures/${detail.closure.id}/import`, {
@@ -207,6 +217,18 @@ export function DailyClosureView({
       const parts = [`Archivo "${s.filename}" procesado: ${s.importedCount} factura(s) 200 CONTADO.`];
       if (s.ignoredConditionCount > 0) {
         parts.push(`${s.ignoredConditionCount} ignoradas por condición (crédito/401).`);
+      }
+      if ((s.duplicateInFileCount ?? 0) > 0) {
+        parts.push(`${s.duplicateInFileCount} fila(s) duplicadas dentro del mismo archivo unificadas.`);
+      }
+      if ((s.skippedOtherDayCount ?? 0) > 0) {
+        const sample =
+          s.skippedOtherDaySamples && s.skippedOtherDaySamples.length > 0
+            ? ` (${s.skippedOtherDaySamples.join(', ')})`
+            : '';
+        parts.push(
+          `${s.skippedOtherDayCount} factura(s) omitidas porque ya están registradas en otro día${sample}.`,
+        );
       }
       if (s.missingFromPreviousCount > 0) {
         parts.push(`${s.missingFromPreviousCount} factura(s) anteriores marcadas para revisión.`);
@@ -274,7 +296,8 @@ export function DailyClosureView({
 
   const handleAddReceipt = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!detail) return;
+    if (!detail || savingManual) return;
+    setSavingManual(true);
     setError(null);
     try {
       const updated = await apiFetch<ClosureDetailResponse>(
@@ -295,11 +318,14 @@ export function DailyClosureView({
       setReceiptNote('');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Error registrando recibo.');
+    } finally {
+      setSavingManual(false);
     }
   };
 
   const handleDeleteReceipt = async (receiptId: number) => {
-    if (!detail) return;
+    if (!detail || savingManual) return;
+    setSavingManual(true);
     try {
       const updated = await apiFetch<ClosureDetailResponse>(
         `/api/closures/${detail.closure.id}/receipts/${receiptId}`,
@@ -308,12 +334,15 @@ export function DailyClosureView({
       setDetail(updated);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'No fue posible quitar el recibo.');
+    } finally {
+      setSavingManual(false);
     }
   };
 
   const handleAddCreditNote = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!detail) return;
+    if (!detail || savingManual) return;
+    setSavingManual(true);
     setError(null);
     try {
       const updated = await apiFetch<ClosureDetailResponse>(
@@ -333,11 +362,14 @@ export function DailyClosureView({
       setNcConcept('');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Error registrando nota crédito.');
+    } finally {
+      setSavingManual(false);
     }
   };
 
   const handleDeleteCreditNote = async (noteId: number) => {
-    if (!detail) return;
+    if (!detail || savingManual) return;
+    setSavingManual(true);
     try {
       const updated = await apiFetch<ClosureDetailResponse>(
         `/api/closures/${detail.closure.id}/credit-notes/${noteId}`,
@@ -346,12 +378,15 @@ export function DailyClosureView({
       setDetail(updated);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'No fue posible quitar la nota crédito.');
+    } finally {
+      setSavingManual(false);
     }
   };
 
   const handleAddConsignment = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!detail) return;
+    if (!detail || savingManual) return;
+    setSavingManual(true);
     setError(null);
     try {
       const updated = await apiFetch<ClosureDetailResponse>(
@@ -370,11 +405,14 @@ export function DailyClosureView({
       setConsRef('');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Error registrando consignación.');
+    } finally {
+      setSavingManual(false);
     }
   };
 
   const handleDeleteConsignment = async (consignmentId: number) => {
-    if (!detail) return;
+    if (!detail || savingManual) return;
+    setSavingManual(true);
     try {
       const updated = await apiFetch<ClosureDetailResponse>(
         `/api/closures/${detail.closure.id}/consignments/${consignmentId}`,
@@ -383,12 +421,15 @@ export function DailyClosureView({
       setDetail(updated);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'No fue posible quitar la consignación.');
+    } finally {
+      setSavingManual(false);
     }
   };
 
   const handleAddComment = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!detail || !commentBody.trim()) return;
+    if (!detail || !commentBody.trim() || savingManual) return;
+    setSavingManual(true);
     setError(null);
     try {
       const updated = await apiFetch<ClosureDetailResponse>(
@@ -402,6 +443,8 @@ export function DailyClosureView({
       setCommentBody('');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'No fue posible publicar el comentario.');
+    } finally {
+      setSavingManual(false);
     }
   };
 
@@ -601,7 +644,11 @@ export function DailyClosureView({
               void downloadAuthenticatedFile(
                 `/api/closures/${c.id}/pdf`,
                 `Informe_Diario_${detail.branch?.code ?? 'sede'}_${c.closureDate}.pdf`,
-              )
+              ).catch((err) => {
+                setError(
+                  err instanceof Error ? err.message : 'No fue posible descargar el informe PDF.',
+                );
+              })
             }
             className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium bg-[#0E7A2A] text-white rounded-lg hover:bg-[#0A5E1F] transition-colors whitespace-nowrap shrink-0"
           >
@@ -995,7 +1042,8 @@ export function DailyClosureView({
                       />
                       <button
                         type="submit"
-                        className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold bg-[#0E7A2A] text-white rounded-lg hover:bg-[#0A5E1F] whitespace-nowrap"
+                        disabled={savingManual}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold bg-[#0E7A2A] text-white rounded-lg hover:bg-[#0A5E1F] disabled:opacity-50 whitespace-nowrap"
                       >
                         <Plus className="w-3.5 h-3.5" />
                         Agregar
@@ -1098,7 +1146,8 @@ export function DailyClosureView({
                       />
                       <button
                         type="submit"
-                        className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold bg-[#0E7A2A] text-white rounded-lg hover:bg-[#0A5E1F] whitespace-nowrap"
+                        disabled={savingManual}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold bg-[#0E7A2A] text-white rounded-lg hover:bg-[#0A5E1F] disabled:opacity-50 whitespace-nowrap"
                       >
                         <Plus className="w-3.5 h-3.5" />
                         Agregar
@@ -1191,7 +1240,8 @@ export function DailyClosureView({
                       />
                       <button
                         type="submit"
-                        className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold bg-[#0E7A2A] text-white rounded-lg hover:bg-[#0A5E1F] whitespace-nowrap"
+                        disabled={savingManual}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold bg-[#0E7A2A] text-white rounded-lg hover:bg-[#0A5E1F] disabled:opacity-50 whitespace-nowrap"
                       >
                         <Plus className="w-3.5 h-3.5" />
                         Agregar
@@ -1294,10 +1344,18 @@ export function DailyClosureView({
                 onChange={(e) => setResponsible(e.target.value)}
                 onBlur={() => {
                   if (canEdit && responsible.trim() !== c.responsiblePerson) {
-                    void apiFetch(`/api/closures/${c.id}/responsible`, {
+                    void apiFetch<ClosureDetailResponse>(`/api/closures/${c.id}/responsible`, {
                       method: 'PUT',
                       body: JSON.stringify({ responsiblePerson: responsible }),
-                    });
+                    })
+                      .then((updated) => setDetail(updated))
+                      .catch((err) => {
+                        setError(
+                          err instanceof Error
+                            ? err.message
+                            : 'No fue posible guardar la persona responsable.',
+                        );
+                      });
                   }
                 }}
                 className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg disabled:bg-slate-50"
@@ -1415,7 +1473,7 @@ export function DailyClosureView({
               />
               <button
                 type="submit"
-                disabled={!commentBody.trim()}
+                disabled={!commentBody.trim() || savingManual}
                 className="px-3.5 py-2 text-xs font-semibold bg-slate-900 text-white rounded-lg hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap"
               >
                 Comentar

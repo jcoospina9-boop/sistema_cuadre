@@ -3,6 +3,7 @@ import * as XLSX from 'xlsx';
 import {
   formatCOP,
   formatLongSpanishDate,
+  isValidIsoDate,
   parseColombianNumber,
   parseErpDateToBogotaIso,
 } from '../src/core/formatters.ts';
@@ -13,6 +14,7 @@ import {
 } from '../src/core/paymentClassifier.ts';
 import { parseErpWorkbook } from '../src/core/excelParser.ts';
 import { calculateDailyReconciliation } from '../src/core/reconciliation.ts';
+import { sanitizeSpreadsheetCell } from '../src/server/exportService.ts';
 
 function buildWorkbookBuffer(
   headers: string[],
@@ -457,5 +459,48 @@ describe('Casos reales de Copaques (importación, mixtos y cálculo)', () => {
     expect(calc.cashSales).toBe(150000);
     expect(calc.cardSales).toBe(120000);
     expect(calc.totalSales).toBe(270000);
+  });
+
+  it('Unifica facturas repetidas dentro del mismo archivo sin duplicar montos', () => {
+    const headers = [
+      'Comprobante',
+      'Numero',
+      'Condicion Pago',
+      'Formas De Pago En Factura Concatenadas',
+      'Valor Documento',
+    ];
+    const rows = [
+      ['FV', '3001', '200 CONTADO', '99 EFECTIVO', 80000],
+      ['FV', '3001', '200 CONTADO', '99 EFECTIVO', 80000],
+      ['FV', '3002', '200 CONTADO', '99 EFECTIVO', 20000],
+    ];
+    const buf = buildWorkbookBuffer(headers, rows, 'xlsx');
+    const parsed = parseErpWorkbook(buf, { targetDate: '2026-12-17' });
+
+    expect(parsed.ok).toBe(true);
+    expect(parsed.duplicateInFileCount).toBe(1);
+    expect(parsed.importedInvoices).toHaveLength(2);
+    const calc = calculateDailyReconciliation({
+      invoices: parsed.importedInvoices,
+      receipts: [],
+      creditNotes: [],
+      consignments: [],
+      previousPendingBalance: 0,
+    });
+    expect(calc.cashSales).toBe(100000);
+  });
+
+  it('Rechaza fechas inexistentes, montos desbordados y neutraliza inyección de fórmulas en Excel/CSV', () => {
+    expect(isValidIsoDate('2026-02-28')).toBe(true);
+    expect(isValidIsoDate('2026-02-31')).toBe(false);
+    expect(isValidIsoDate('2026-13-01')).toBe(false);
+    expect(parseErpDateToBogotaIso('31/02/2026')).toBeNull();
+    expect(parseColombianNumber('99999999999999999999')).toBeNull();
+
+    expect(sanitizeSpreadsheetCell('=SUM(A1:A5)')).toBe("'=SUM(A1:A5)");
+    expect(sanitizeSpreadsheetCell('+1234')).toBe("'+1234");
+    expect(sanitizeSpreadsheetCell('@cmd')).toBe("'@cmd");
+    expect(sanitizeSpreadsheetCell('Cliente normal')).toBe('Cliente normal');
+    expect(sanitizeSpreadsheetCell(45000)).toBe(45000);
   });
 });

@@ -9,7 +9,7 @@ export async function runRailwayAutoMigrations(): Promise<void> {
   if (isCloudSqlEnv()) {
     return;
   }
-  if (!process.env['DATABASE_URL']) {
+  if (!process.env['DATABASE_URL'] && !process.env['DATABASE_PRIVATE_URL']) {
     return;
   }
 

@@ -151,9 +151,27 @@ export interface GeminiAnalysisResult {
 
 // Held strictly in JS memory (never localStorage) as fallback if iframe blocks third-party cookies
 let inMemoryToken: string | null = null;
+let onUnauthorizedHandler: (() => void) | null = null;
 
 export function setInMemoryAuthToken(token: string | null): void {
   inMemoryToken = token;
+}
+
+export function setOnUnauthorizedHandler(handler: (() => void) | null): void {
+  onUnauthorizedHandler = handler;
+}
+
+function maybeNotifyUnauthorized(path: string, status: number): void {
+  if (
+    status === 401 &&
+    onUnauthorizedHandler &&
+    !path.startsWith('/api/auth/login') &&
+    !path.startsWith('/api/auth/me') &&
+    !path.startsWith('/api/auth/bootstrap-dev')
+  ) {
+    inMemoryToken = null;
+    onUnauthorizedHandler();
+  }
 }
 
 export class ApiError extends Error {
@@ -186,13 +204,23 @@ export async function apiFetch<T>(
     headers.set('Content-Type', 'application/json');
   }
 
-  const response = await fetch(path, {
-    ...options,
-    headers,
-    credentials: 'include',
-  });
+  let response: Response;
+  try {
+    response = await fetch(path, {
+      ...options,
+      headers,
+      credentials: 'include',
+    });
+  } catch {
+    throw new ApiError(
+      'No se pudo conectar con el servidor. Verifica tu conexión a internet e intenta nuevamente.',
+      0,
+      {},
+    );
+  }
 
   if (!response.ok) {
+    maybeNotifyUnauthorized(path, response.status);
     let payload: Record<string, unknown> = {};
     try {
       payload = (await response.json()) as Record<string, unknown>;
@@ -221,13 +249,21 @@ export async function downloadAuthenticatedFile(
     headers.set('Authorization', `Bearer ${inMemoryToken}`);
   }
 
-  const response = await fetch(path, {
-    method: 'GET',
-    headers,
-    credentials: 'include',
-  });
+  let response: Response;
+  try {
+    response = await fetch(path, {
+      method: 'GET',
+      headers,
+      credentials: 'include',
+    });
+  } catch {
+    throw new Error(
+      'No se pudo conectar con el servidor para descargar el archivo. Intenta nuevamente.',
+    );
+  }
 
   if (!response.ok) {
+    maybeNotifyUnauthorized(path, response.status);
     let msg = 'No fue posible descargar el archivo.';
     try {
       const json = (await response.json()) as { error?: string };

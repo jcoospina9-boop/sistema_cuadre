@@ -12,6 +12,7 @@ import { getTodayBogota } from './core/formatters.ts';
 import {
   apiFetch,
   setInMemoryAuthToken,
+  setOnUnauthorizedHandler,
   type BranchSummary,
   type SessionUser,
 } from './lib/api.ts';
@@ -76,7 +77,12 @@ export default function App() {
   };
 
   useEffect(() => {
+    setOnUnauthorizedHandler(() => {
+      setUser(null);
+      setBranches([]);
+    });
     void hydrateSession();
+    return () => setOnUnauthorizedHandler(null);
   }, []);
 
   const handleAuthenticated = async (loggedUser: SessionUser) => {
