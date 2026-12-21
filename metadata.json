@@ -1,0 +1,6 @@
+{
+  "name": "Copaques — Cuadre Diario de Caja",
+  "description": "Aplicación multisede de cuadre diario de caja para las 9 sedes de Copaques, con importación de archivos del ERP, cálculo determinista de efectivo a consignar a Celta, informe PDF y revisión consolidada.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
