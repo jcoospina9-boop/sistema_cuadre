@@ -200,6 +200,7 @@ const EXCLUDED_FILES = new Set([
   'firebase-admin.ts',
   'image_4458f9a8.png',
   'image_41955b5e.png',
+  'image_1a0e9826.png',
   '.DS_Store',
 ]);
 
