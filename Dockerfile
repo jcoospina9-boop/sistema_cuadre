@@ -4,7 +4,7 @@ WORKDIR /app
 
 ENV TZ=America/Bogota
 
-COPY package.json .npmrc ./
+COPY package.json ./
 RUN npm install --legacy-peer-deps --no-audit --no-fund
 
 COPY . .

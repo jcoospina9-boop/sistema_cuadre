@@ -201,6 +201,7 @@ const EXCLUDED_FILES = new Set([
   'image_4458f9a8.png',
   'image_41955b5e.png',
   'image_1a0e9826.png',
+  'image_b5f4dac8.png',
   '.DS_Store',
 ]);
 
